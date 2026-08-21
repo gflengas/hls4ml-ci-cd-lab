@@ -8,6 +8,13 @@ variables:
   VITIS_IMAGE: "your-vitis-2023.2-image"
   MODELS_DIR: "models"
   TEST_MODELS: ""
+  # Empty preserves the current Stage-1 defaults where applicable.
+  REUSE_FACTOR: ""
+  CLOCK_PERIOD_NS: "5"
+  PROFILING_FIFO_DEPTH: "100000"
+  TARGET_BOARD: "zcu102"
+  SKIP_COSIM: "false"
+  SKIP_HIL: "false"
   DASHBOARD_PUBLIC_BASE_URL: ""
   DASHBOARD_UPLOAD_BASE_URL: ""
 
@@ -76,7 +83,10 @@ check:
         tar -czf ci_artifacts/base_env.tar.gz -C /opt/conda/envs "$BASE_ENV"
       fi
   cache:
-    key: hls4ml-check
+    key:
+      files:
+        - envs/environment-base.yml
+      prefix: hls4ml-check
     paths:
       - ci_artifacts/base_env.tar.gz
     policy: pull-push
@@ -103,7 +113,19 @@ generate_model_pipeline:
 
 run_model_pipeline:
   inherit:
-    variables: false
+    variables:
+      - GIT_SUBMODULE_STRATEGY
+      - VITIS_IMAGE
+      - HLS4ML_RUNNER_TAG
+      - DASHBOARD_PUBLIC_BASE_URL
+      - DASHBOARD_UPLOAD_BASE_URL
+      - TEST_MODELS
+      - REUSE_FACTOR
+      - CLOCK_PERIOD_NS
+      - PROFILING_FIFO_DEPTH
+      - TARGET_BOARD
+      - SKIP_COSIM
+      - SKIP_HIL
   stage: build
   needs:
     - generate_model_pipeline

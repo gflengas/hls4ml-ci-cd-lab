@@ -4,216 +4,29 @@
 from __future__ import annotations
 
 import json
-import re
 import shutil
 from pathlib import Path
 
-
-def extract_number(value: str) -> str:
-    """Return the first integer or decimal number in a string.
-
-    Args:
-        value: Text containing a report table cell.
-
-    Returns:
-        First number found, or ``"N/A"`` when the string has no number.
-    """
-    match = re.search(r"-?\d+(?:\.\d+)?", value)
-    return match.group(0) if match else "N/A"
-
-
-def parse_hls_compile_report(hls_rpt: Path) -> dict[str, str]:
-    """Parse latency metrics from a text hls_compile report."""
-    lines = hls_rpt.read_text(encoding="utf-8", errors="ignore").splitlines()
-    best: tuple[int, float, str] | None = None
-
-    for line in lines:
-        if not line.strip().startswith("|"):
-            continue
-        parts = [part.strip() for part in line.strip().strip("|").split("|")]
-        if len(parts) < 7:
-            continue
-        if not parts[3].isdigit():
-            continue
-        try:
-            latency_cycles = int(parts[3])
-            latency_ns = float(parts[4])
-        except ValueError:
-            continue
-        if best is None or latency_cycles > best[0]:
-            interval = extract_number(parts[6])
-            best = (latency_cycles, latency_ns, interval)
-
-    if best is None:
-        raise ValueError(f"Failed to parse HLS latency in {hls_rpt}")
-
-    latency_cycles, latency_ns, interval = best
-    latency_us = latency_ns / 1000.0
-    return {
-        "hls_ii_min": interval,
-        "hls_ii_max": interval,
-        "hls_latency_min_us": f"{latency_us:.3f} us",
-        "hls_latency_avg_us": f"{latency_us:.3f} us",
-        "hls_latency_max_us": f"{latency_us:.3f} us",
-        "hls_latency_cycles": str(latency_cycles),
-    }
-
-
-def parse_rtl_cosim(cosim_rpt: Path) -> dict[str, str]:
-    """Parse RTL co-simulation latency and interval metrics."""
-    lines = cosim_rpt.read_text(encoding="utf-8", errors="ignore").splitlines()
-
-    def parse_line(target: str) -> dict[str, str] | None:
-        """Parse the first cosimulation table row matching a language target."""
-        for line in lines:
-            if target not in line or "|" not in line:
-                continue
-            numbers = re.findall(r"-?\d+(?:\.\d+)?", line)
-            if len(numbers) < 6:
-                continue
-            metrics = {
-                "rtl_latency_min_cycles": numbers[0],
-                "rtl_latency_avg_cycles": numbers[1],
-                "rtl_latency_max_cycles": numbers[2],
-                "rtl_interval_min_cycles": numbers[3],
-                "rtl_interval_avg_cycles": numbers[4],
-                "rtl_interval_max_cycles": numbers[5],
-            }
-            if len(numbers) >= 7:
-                metrics["rtl_total_exec_cycles"] = numbers[6]
-            return metrics
-        return None
-
-    return parse_line("Verilog") or parse_line("VHDL") or {}
-
-
-def parse_utilization(util_path: Path) -> dict[str, str]:
-    """Parse implementation utilization metrics from a Vivado report."""
-    lines = util_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-
-    for line in lines:
-        if "(top)" not in line or not line.strip().startswith("|"):
-            continue
-        parts = [part.strip() for part in line.strip().strip("|").split("|")]
-        if len(parts) < 11:
-            break
-        return {
-            "impl_lut": extract_number(parts[2]),
-            "impl_ff": extract_number(parts[6]),
-            "impl_bram36": extract_number(parts[7]),
-            "impl_bram18": extract_number(parts[8]),
-            "impl_uram": extract_number(parts[9]),
-            "impl_dsp": extract_number(parts[10]),
-        }
-
-    summary = {}
-
-    patterns = {
-        r"^\|\s*CLB LUTs\s*\|": "impl_lut",
-        r"^\|\s*CLB Registers\s*\|": "impl_ff",
-        r"^\|\s*RAMB36/FIFO": "impl_bram36",
-        r"^\|\s*RAMB18\s*\|": "impl_bram18",
-        r"^\|\s*DSPs\s*\|": "impl_dsp",
-        r"^\|\s*URAM\s*\|": "impl_uram",
-        r"^\|\s*URAMs\s*\|": "impl_uram",
-    }
-
-    for line in lines:
-        for pattern, field in patterns.items():
-            if re.search(pattern, line):
-                parts = [part.strip() for part in line.strip().strip("|").split("|")]
-                if len(parts) >= 2:
-                    value = extract_number(parts[1])
-                    if value != "N/A":
-                        summary[field] = value
-                break
-
-    if summary:
-        return summary
-    raise ValueError(f"Failed to parse utilization in {util_path}")
-
-
-def parse_timing_summary(timing_path: Path) -> dict[str, str]:
-    """Parse routed timing slack and clock metrics from a Vivado report."""
-    lines = timing_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-    clk_period = "N/A"
-    clk_freq = "N/A"
-
-    in_clock_summary = False
-    for line in lines:
-        if "Clock Summary" in line:
-            in_clock_summary = True
-            continue
-        if not in_clock_summary:
-            continue
-        if line.strip().startswith("Clock"):
-            continue
-        if not line.strip() or set(line.strip()) <= {"-"}:
-            continue
-        numbers = re.findall(r"-?\d+(?:\.\d+)?", line)
-        if len(numbers) >= 2:
-            clk_period = numbers[-2]
-            clk_freq = numbers[-1]
-            break
-
-    in_summary = False
-    for idx, line in enumerate(lines):
-        if "Design Timing Summary" in line:
-            in_summary = True
-            continue
-        if not in_summary:
-            continue
-        if not line.strip().startswith("WNS("):
-            continue
-
-        for j in range(idx + 1, min(idx + 6, len(lines))):
-            candidate = lines[j].strip()
-            if not candidate or set(candidate) <= {"-", " "}:
-                continue
-            values = re.findall(r"-?\d+(?:\.\d+)?", candidate)
-            if len(values) < 12:
-                continue
-            return {
-                "wns_ns": values[0],
-                "clk_period_ns": clk_period,
-                "clk_freq_mhz": clk_freq,
-            }
-
-    raise ValueError(f"Failed to parse timing summary in {timing_path}")
-
-
-def parse_power_summary(power_path: Path) -> dict[str, str]:
-    """Parse total, dynamic, and static power from a Vivado power report."""
-    text = power_path.read_text(encoding="utf-8", errors="ignore")
-
-    def find(pattern: str) -> str:
-        """Return the first regex capture group or ``"N/A"``."""
-        match = re.search(pattern, text)
-        return match.group(1) if match else "N/A"
-
-    power_total = find(r"Total On-Chip Power \(W\)\s*\|\s*([0-9.]+)")
-    power_dynamic = find(r"Dynamic \(W\)\s*\|\s*([0-9.]+)")
-    power_static = find(r"Device Static \(W\)\s*\|\s*([0-9.]+)")
-    if "N/A" in (power_total, power_dynamic, power_static):
-        raise ValueError(f"Failed to parse power in {power_path}")
-    return {
-        "power_total_w": power_total,
-        "power_dynamic_w": power_dynamic,
-        "power_static_w": power_static,
-    }
-
-
-def parse_impl_elapsed(runme_log: Path) -> dict[str, str]:
-    """Parse total implementation elapsed seconds from Vivado run logs."""
-    text = runme_log.read_text(encoding="utf-8", errors="ignore")
-    matches = re.findall(r"elapsed = (\d+):(\d+):(\d+)", text)
-    if not matches:
-        raise ValueError(f"No elapsed time found in {runme_log}")
-
-    total = 0
-    for hours, minutes, seconds in matches:
-        total += int(hours) * 3600 + int(minutes) * 60 + int(seconds)
-    return {"impl_elapsed_sec": str(total)}
+try:
+    from .report_parsers import (
+        is_timing_met,
+        parse_hls_compile_report,
+        parse_impl_elapsed,
+        parse_power_summary,
+        parse_rtl_cosim,
+        parse_timing_summary,
+        parse_utilization,
+    )
+except ImportError:  # Direct script execution from ci/.
+    from report_parsers import (
+        is_timing_met,
+        parse_hls_compile_report,
+        parse_impl_elapsed,
+        parse_power_summary,
+        parse_rtl_cosim,
+        parse_timing_summary,
+        parse_utilization,
+    )
 
 
 def update_if_present(metrics: dict[str, str], path: Path | None, parser) -> None:
@@ -253,10 +66,6 @@ def report_paths(model_dir: Path) -> dict[str, Path | None]:
     project_dir = vitis_project_dir(model_dir)
     final_reports = project_dir / "final_reports"
     export_dir = project_dir / "export"
-    impl_run_dir = (
-        project_dir
-        / "vitis_workspace/system_link/_x/link/vivado/vpl/prj/prj.runs/impl_1"
-    )
 
     return {
         "util_rpt": final_reports / "impl_1_full_util_routed.rpt",
@@ -265,16 +74,26 @@ def report_paths(model_dir: Path) -> dict[str, Path | None]:
         ),
         "power_rpt": final_reports / "impl_1_power_routed.rpt",
         "cosim_rpt": final_reports / "hls_cosim.rpt",
-        "impl_runme_log": impl_run_dir / "runme.log",
+        # Relocated by the cosim_implementation job's after_script before it
+        # deletes vitis_workspace/system_link/_x/, which is where Vivado
+        # actually writes this log.
+        "impl_runme_log": final_reports / "impl_1_runme.log",
         "hls_compile_rpt": final_reports / "hls_compile.rpt",
         "model_info": model_dir / "model_info.json",
         "pynq_driver": export_dir / "axi_stream_driver.py",
         "bit_file": export_dir / "system.bit",
         "hwh_file": export_dir / "system.hwh",
+        # Stage 4 (HIL) validates and consumes these directly from
+        # ci_artifacts/<model>/ - see ci/hil_handoff.py and
+        # finalize_hil_export() in ci/implement_stage.py, which is what actually
+        # assembles this self-contained export/ directory.
+        "hil_manifest": export_dir / "hil_manifest.json",
+        "tb_input_features": export_dir / "tb_input_features.dat",
+        "tb_output_predictions": export_dir / "tb_output_predictions.dat",
     }
 
 
-def main() -> None:
+def main() -> int:
     """Collect completed model runs and write ``model_comparison.json``."""
     base = Path("results")
     model_dirs = sorted(
@@ -312,6 +131,9 @@ def main() -> None:
         update_if_present(metrics, model_info, parse_model_info)
         update_if_present(metrics, hls_compile_rpt, parse_hls_compile_report)
         update_if_present(metrics, cosim_rpt, parse_rtl_cosim)
+
+        if "wns_ns" in metrics:
+            metrics["timing_met"] = is_timing_met(metrics["wns_ns"])
 
         artifacts_root = Path("ci_artifacts") / model_name
         artifacts_root.mkdir(parents=True, exist_ok=True)
@@ -352,6 +174,10 @@ def main() -> None:
             "pynq_drivers": stage_many([paths["pynq_driver"]]),
             "bit_files": stage_many([paths["bit_file"]]),
             "hwh_files": stage_many([paths["hwh_file"]]),
+            "hil_manifest_files": stage_many([paths["hil_manifest"]]),
+            "hil_test_vector_files": stage_many(
+                [paths["tb_input_features"], paths["tb_output_predictions"]]
+            ),
         }
 
         rows.append({**metrics, **sources})
@@ -363,12 +189,19 @@ def main() -> None:
         json.dump(rows, file, indent=2)
 
     if not model_dirs:
-        print("No model directories found under results/. Wrote empty comparison JSON.")
+        print(
+            "ERROR: No model directories found under results/ after all model "
+            "chains became terminal. Wrote empty comparison JSON."
+        )
     elif not rows:
-        print("No completed model runs found. Wrote empty comparison JSON.")
+        print(
+            "ERROR: No completed model runs found after all model chains became "
+            "terminal. Wrote empty comparison JSON."
+        )
 
     print(f"Wrote {json_path}")
+    return 0 if rows else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
